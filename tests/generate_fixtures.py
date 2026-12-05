@@ -44,7 +44,7 @@ def tile_id(tx, ty):
 def generate(directory):
     directory.mkdir(parents=True, exist_ok=True)
     names = ['valid', 'unknown-version', 'missing-table', 'wrong-types', 'negative-tid',
-             'huge-tid', 'duplicate-layers', 'malformed-protobuf', 'non-png', 'wrong-ihdr',
+             'huge-tid', 'duplicate-layers', 'malformed-protobuf', 'non-png', 'wrong-ihdr', 'repeated-name', 'ordered-tiles', 'descending-tiles', 'descending-layers',
              'null-tile', 'wrong-tile-type', 'view', 'bad-config-schema', 'bad-decimal',
              'missing-ls', 'null-config', 'empty-layers', 'unknown-fields', 'bad-group',
              'overflow-varint', 'missing-id', 'max-id', 'wrong-wire', 'bad-key-type',
@@ -75,6 +75,8 @@ def generate(directory):
         ls = layer(1, b'Layer 1') + layer(9999, b'Reference Layer', b'\x18\x02\x20\x01')
         if name == 'utf8': ls = layer(1, 'Слой é 日本 😀'.encode())
         if name == 'invalid-utf8': ls = layer(1, b'\xff\xc0\x80\xed\xa0\x80\xf4\x90\x80\x80\xe2\x82')
+        if name == 'repeated-name': ls = layer(1, b'X' * 1024, field(2, b'N\0Z'))
+        if name == 'descending-layers': ls = layer(9999, b'') + layer(1, b'L')
         if name == 'duplicate-layers': ls += layer(1, b'Duplicate')
         if name == 'malformed-protobuf': ls = b'\x0a\x7f\x08'
         if name == 'empty-layers': ls = b''
@@ -113,6 +115,7 @@ def generate(directory):
         if name == 'view': con.execute('CREATE VIEW surface_1 AS SELECT 0 AS tid, X\'00\' AS tile')
         elif name != 'missing-table':
             schema = 'tid INTEGER PRIMARY KEY NOT NULL,tile BLOB NOT NULL'
+            if name == 'descending-tiles': schema = 'tid INTEGER PRIMARY KEY DESC NOT NULL,tile BLOB NOT NULL'
             if name == 'wrong-types': schema = 'tid TEXT PRIMARY KEY NOT NULL,tile BLOB NOT NULL'
             if name == 'null-tile': schema = 'tid INTEGER PRIMARY KEY NOT NULL,tile BLOB'
             con.execute('CREATE TABLE surface_1(' + schema + ') WITHOUT ROWID')
@@ -122,6 +125,9 @@ def generate(directory):
             if name == 'negative-tid': tids = [-1]
             if name == 'huge-tid': tids = [2**63 - 1]
             tile = png()
+            if name == 'ordered-tiles':
+                tids = range(1024)
+                tile = b''
             if name == 'non-png': tile = b'not png'
             if name == 'wrong-ihdr': tile = png(64)
             if name == 'null-tile': tile = None

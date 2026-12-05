@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 from contextlib import closing
 import json
+import os
 import pathlib
 import sqlite3
 import subprocess
@@ -42,6 +43,47 @@ with tempfile.TemporaryDirectory() as directory:
     before = fixture.read_bytes()
     assert subprocess.run([tool, '--thumbnail', str(fixture), str(fixture)], capture_output=True).returncode == 1
     assert fixture.read_bytes() == before
+    # A redirected summary can fail at flush even after parsing succeeds.
+    with fixture.open('rb') as read_only:
+        result = subprocess.run([tool, str(fixture)], stdout=read_only, stderr=subprocess.PIPE)
+    assert result.returncode == 1 and b'cannot write summary' in result.stderr
+
+    if hasattr(os, 'mkfifo'):
+        pipe = target.with_name('input.fifo')
+        os.mkfifo(pipe)
+        # Keep a writer present so the CLI can open its reader before seeking.
+        fd = os.open(pipe, os.O_RDWR)
+        try:
+            result = subprocess.run([tool, str(pipe)], capture_output=True, timeout=10)
+        finally:
+            os.close(fd)
+        assert result.returncode == 1 and b'cannot seek input' in result.stderr
+
+    # Stop a buffered thumbnail write at close, while leaving stdout usable.
+    if sys.platform != 'win32':
+        import resource
+        import signal
+
+        def limit_output():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (1, 1))
+
+        partial = target.with_name('limited.jpg')
+        result = subprocess.run([tool, '--thumbnail', str(partial), str(fixture)],
+                                capture_output=True, preexec_fn=limit_output)
+        assert result.returncode == 1 and b'cannot write thumbnail' in result.stderr
+
+    for name, value in [('absent', None), ('empty', b'')]:
+        drawing = target.with_name(name + '.spd')
+        drawing.write_bytes(fixture.read_bytes())
+        with closing(sqlite3.connect(drawing)) as db, db:
+            if value is None:
+                db.execute("DELETE FROM config WHERE name='thumbnail'")
+            else:
+                db.execute("UPDATE config SET value=? WHERE name='thumbnail'", (value,))
+        output = target.with_name(name + '.jpg')
+        subprocess.run([tool, '--thumbnail', str(output), str(drawing)], check=True, capture_output=True)
+        assert output.read_bytes() == b''
 assert subprocess.run([tool, '--strict', str(fixture.with_name('unknown-version.spd'))], capture_output=True).returncode == 1
 assert subprocess.run([tool, '--require-png-128', str(fixture.with_name('non-png.spd'))], capture_output=True).returncode == 1
 assert subprocess.run([tool, '--bad-option'], capture_output=True).returncode == 2
