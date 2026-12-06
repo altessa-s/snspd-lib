@@ -71,6 +71,31 @@ static bool printable(spd_bytes b) {
     if (b.data[i] < 32 || b.data[i] == 127) return false;
   return utf8((spd_string){(const char*)b.data, b.size});
 }
+typedef struct tile_stats {
+  uint64_t min_tx, max_tx;
+  uint32_t min_ty, max_ty;
+  size_t bytes, min_bytes, max_bytes;
+} tile_stats;
+
+static tile_stats summarize_tiles(const spd_layer* layer) {
+  tile_stats stats = {0};
+  if (layer->tile_count == 0) return stats;
+
+  /* Ascending tid also orders the tile columns. */
+  stats.min_tx = layer->tiles[0].tx;
+  stats.max_tx = layer->tiles[layer->tile_count - 1].tx;
+  stats.min_ty = layer->tiles[0].ty;
+  stats.min_bytes = layer->tiles[0].png.size;
+  for (size_t i = 0; i < layer->tile_count; i++) {
+    const spd_tile* tile = &layer->tiles[i];
+    if (tile->ty < stats.min_ty) stats.min_ty = tile->ty;
+    if (tile->ty > stats.max_ty) stats.max_ty = tile->ty;
+    stats.bytes += tile->png.size;
+    if (tile->png.size < stats.min_bytes) stats.min_bytes = tile->png.size;
+    if (tile->png.size > stats.max_bytes) stats.max_bytes = tile->png.size;
+  }
+  return stats;
+}
 static void json(const spd_drawing* d, size_t size) {
   printf(
       "{\"had_wal_header\":%s,\"file_bytes\":%zu,\"config_count\":%zu,\"extra_"
@@ -110,26 +135,15 @@ static void json(const spd_drawing* d, size_t size) {
     else
       printf("null");
     printf(",\"unknown_field_count\":%zu,\"grid\":", l->unknown_field_count);
-    uint64_t minx = UINT64_MAX, maxx = 0;
-    uint32_t miny = UINT32_MAX, maxy = 0;
-    size_t bytes = 0, minbytes = SIZE_MAX, maxbytes = 0;
-    for (size_t j = 0; j < l->tile_count; j++) {
-      const spd_tile* t = &l->tiles[j];
-      if (t->tx < minx) minx = t->tx;
-      if (t->tx > maxx) maxx = t->tx;
-      if (t->ty < miny) miny = t->ty;
-      if (t->ty > maxy) maxy = t->ty;
-      bytes += t->png.size;
-      if (t->png.size < minbytes) minbytes = t->png.size;
-      if (t->png.size > maxbytes) maxbytes = t->png.size;
-    }
+    tile_stats stats = summarize_tiles(l);
     if (l->tile_count != 0)
       printf("{\"min_tx\":%llu,\"max_tx\":%llu,\"min_ty\":%u,\"max_ty\":%u}",
-             (unsigned long long)minx, (unsigned long long)maxx, miny, maxy);
+             (unsigned long long)stats.min_tx, (unsigned long long)stats.max_tx,
+             stats.min_ty, stats.max_ty);
     else
       printf("null");
     printf(",\"tile_bytes\":%zu,\"min_tile_bytes\":%zu,\"max_tile_bytes\":%zu}",
-           bytes, l->tile_count == 0 ? 0 : minbytes, maxbytes);
+           stats.bytes, stats.min_bytes, stats.max_bytes);
   }
   printf("]}\n");
 }
@@ -167,25 +181,12 @@ static void text(const spd_drawing* d, size_t size) {
     if (!r.is_null)
       printf("bounds_pixels %.17g %.17g %.17g %.17g\n", r.x, r.y, r.width,
              r.height);
-    size_t bytes = 0;
-    for (size_t j = 0; j < l->tile_count; j++) bytes += l->tiles[j].png.size;
-    printf("tile_bytes %zu\n", bytes);
+    tile_stats stats = summarize_tiles(l);
+    printf("tile_bytes %zu\n", stats.bytes);
     if (l->tile_count != 0) {
-      uint64_t minx = UINT64_MAX, maxx = 0;
-      uint32_t miny = UINT32_MAX, maxy = 0;
-      size_t minbytes = SIZE_MAX, maxbytes = 0;
-      for (size_t j = 0; j < l->tile_count; j++) {
-        const spd_tile* t = &l->tiles[j];
-        if (t->tx < minx) minx = t->tx;
-        if (t->tx > maxx) maxx = t->tx;
-        if (t->ty < miny) miny = t->ty;
-        if (t->ty > maxy) maxy = t->ty;
-        if (t->png.size < minbytes) minbytes = t->png.size;
-        if (t->png.size > maxbytes) maxbytes = t->png.size;
-      }
       printf("grid_tx %llu %llu\ngrid_ty %u %u\ntile_size_range %zu %zu\n",
-             (unsigned long long)minx, (unsigned long long)maxx, miny, maxy,
-             minbytes, maxbytes);
+             (unsigned long long)stats.min_tx, (unsigned long long)stats.max_tx,
+             stats.min_ty, stats.max_ty, stats.min_bytes, stats.max_bytes);
     } else
       printf("grid null\n");
   }
@@ -223,6 +224,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   if (fseek(f, 0, SEEK_END) != 0) {
+    fprintf(stderr, "cannot seek input\n");
     fclose(f);
     return 1;
   }
@@ -236,12 +238,14 @@ int main(int argc, char** argv) {
   size_t size = (size_t)length;
   uint8_t* data = malloc(size == 0 ? 1 : size);
   if (data == nullptr) {
+    fprintf(stderr, "cannot allocate input buffer\n");
     fclose(f);
     return 1;
   }
   bool read_ok = fread(data, 1, size, f) == size;
   if (fclose(f) != 0) read_ok = false;
   if (!read_ok) {
+    fprintf(stderr, "cannot read input\n");
     free(data);
     return 1;
   }
@@ -257,20 +261,25 @@ int main(int argc, char** argv) {
   if (thumb != nullptr) {
     /* Exclusive creation avoids truncating the input or any existing file. */
     f = fopen(thumb, "wbx");
-    if (f == nullptr)
+    if (f == nullptr) {
+      fprintf(stderr, "cannot create thumbnail output\n");
       ok = false;
-    else {
-      ok = fwrite(d->canvas.thumbnail.data, 1, d->canvas.thumbnail.size, f) ==
-           d->canvas.thumbnail.size;
+    } else {
+      spd_bytes image = d->canvas.thumbnail;
+      if (image.size != 0 && fwrite(image.data, 1, image.size, f) != image.size)
+        ok = false;
       if (fclose(f) != 0) ok = false;
+      if (!ok) fprintf(stderr, "cannot write thumbnail output\n");
     }
-    if (!ok) fprintf(stderr, "cannot create thumbnail output\n");
   }
   if (as_json)
     json(d, size);
   else
     text(d, size);
-  if (fflush(stdout) != 0 || ferror(stdout)) ok = false;
+  if (fflush(stdout) != 0 || ferror(stdout)) {
+    fprintf(stderr, "cannot write summary\n");
+    ok = false;
+  }
   spd_drawing_free(d);
   return ok ? 0 : 1;
 }

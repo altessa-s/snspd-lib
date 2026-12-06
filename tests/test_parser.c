@@ -86,6 +86,53 @@ static void malformed(void) {
   (void)open_fixture("corrupt-header", nullptr, SPD_ERR_UNSUPPORTED_FORMAT);
   (void)open_fixture("empty", nullptr, SPD_ERR_UNEXPECTED_EOF);
 }
+static void snapshot_padding(void) {
+  size_t size;
+  uint8_t* input = load("valid", &size);
+  spd_options options = spd_options_default();
+  spd_drawing sentinel;
+  spd_drawing* drawing = &sentinel;
+  spd_error error;
+
+  /* One byte short of the padded snapshot must fail before SQLite starts. */
+  options.limits.max_memory_bytes =
+      2 * sizeof(spd_block) + sizeof(spd_owner) + size + 31;
+  CHECK(spd_open(input, size, &options, &drawing, &error) == SPD_ERR_LIMIT);
+  CHECK(drawing == &sentinel && error.value == 0);
+  free(input);
+}
+#ifdef SPD_TEST_WRAP_KEEP
+static bool fail_config_key;
+void* __real_spd__internal_keep(spd_owner*, spd_meter*, size_t);
+void* __wrap_spd__internal_keep(spd_owner* owner, spd_meter* meter,
+                                size_t size) {
+  if (fail_config_key && size == sizeof("fmt_ver")) {
+    /* Model malloc failing on the first key after its last unit of work.
+     * Attempting the value would replace the allocation error with LIMIT. */
+    meter->work = 0;
+    meter->status = SPD_ERR_OUT_OF_MEMORY;
+    return nullptr;
+  }
+  return __real_spd__internal_keep(owner, meter, size);
+}
+static void config_key_failure(void) {
+  fail_config_key = true;
+  (void)open_fixture("valid", nullptr, SPD_ERR_OUT_OF_MEMORY);
+  fail_config_key = false;
+}
+#endif
+static void repeated_name(void) {
+  spd_drawing* d = open_fixture("repeated-name", nullptr, SPD_OK);
+  const spd_layer* l = &d->layers[0];
+  CHECK(l->name.length == 3 && memcmp(l->name.data, "N\0Z", 4) == 0);
+  CHECK(l->raw.size > 1024);
+
+  /* The original field is already preserved in raw; only the final name
+   * needs its own NUL-terminated allocation. */
+  for (spd_block* b = ((spd_owner*)d)->blocks; b != nullptr; b = b->h.next)
+    CHECK(b->h.size != 1025);
+  spd_drawing_free(d);
+}
 static void extra_tables_and_retained_storage(void) {
   spd_drawing* d = open_fixture("sqlite-prefix", nullptr, SPD_OK);
   CHECK(d->extra_table_count == 4);
@@ -166,6 +213,22 @@ static void model(void) {
   r = spd_painted_bounds(d, nullptr);
   CHECK(isfinite(r.x) && r.y == 274176 && r.width == 128 && r.height == 128 &&
         !r.is_null);
+  spd_drawing_free(d);
+  /* A primary-key scan needs one adjacent comparison per tile. Leave room
+   * for the snapshot, tile array, VM steps and metadata. */
+  spd_options ordered = spd_options_default();
+  ordered.limits.max_work = 250000;
+  d = open_fixture("ordered-tiles", &ordered, SPD_OK);
+  CHECK(d->layers[0].tile_count == 1024 &&
+        d->layers[0].tiles[1023].tid == 1023);
+  spd_drawing_free(d);
+  d = open_fixture("descending-layers", nullptr, SPD_OK);
+  CHECK(d->layers[0].id == 9999 && d->layers[1].id == 1);
+  CHECK(d->layers[0].name.length == 0 && d->layers[0].name.data[0] == 0);
+  spd_drawing_free(d);
+  d = open_fixture("descending-tiles", nullptr, SPD_OK);
+  CHECK(d->layers[0].tiles[0].tid == 7997345 &&
+        d->layers[0].tiles[2].tid == 8009634);
   spd_drawing_free(d);
   d = open_fixture("grid-boundary", nullptr, SPD_OK);
   tiles = d->layers[0].tiles;
@@ -384,6 +447,11 @@ int main(int argc, char** argv) {
     free(bytes);
     return 0;
   }
+  snapshot_padding();
+#ifdef SPD_TEST_WRAP_KEEP
+  config_key_failure();
+#endif
+  repeated_name();
   extra_tables_and_retained_storage();
   schema_variants_rounding_and_corruption();
   malformed();
