@@ -165,6 +165,7 @@ Install once at startup. Callbacks must return normally.
 ```sh
 spddump drawing.spd
 spddump --json drawing.spd
+spddump --strict drawing.spd
 spddump --require-png-128 drawing.spd
 spddump --thumbnail thumbnail.jpg drawing.spd
 ```
@@ -184,7 +185,7 @@ The exact public export set is nine functions; static archive helpers use the
 reserved `spd__internal_` prefix. Public functions are declared with `SPD_API`
 in the public headers. Version comes only from `SNSPD_VERSION_MAJOR/MINOR/PATCH` in
 `include/snspd/snspd.h`. CMake and relocatable pkg-config metadata derive it.
-Until 1.0, ABI compatibility is limited to one minor version.
+From 1.0, ABI compatibility follows the major version.
 
 Layout follows snnote-lib: `include/snspd/` is the public contract; `src/` holds
 model, private SQLite reader and atomic logging; `cmake/` holds package metadata;
