@@ -3,6 +3,7 @@
  * found in the LICENSE file. */
 #include <snspd/snspd.h>
 #include <stdio.h>
+/* Link-and-run check that the installed C headers and library work together. */
 int main(void) {
   spd_options options = spd_options_default();
   printf("%s\n", SNSPD_VERSION_STRING);
