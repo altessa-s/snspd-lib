@@ -443,24 +443,25 @@ static bool sort_unique(parser* p, void* base, size_t count, size_t size,
 
   return p->meter.status == SPD_OK;
 }
-/* Read the config table into a key-sorted array with unique keys. */
-static bool configs(parser* p) {
-  spd_drawing* d = &p->owner->drawing;
+/* Fill one slot of the row array from the current row of the statement;
+ * records the failure and returns false when the row is rejected. */
+typedef bool (*row_reader)(parser*, sqlite3_stmt*, void*);
+/* Count the rows of count_sql up to limit, allocate drawing storage for that
+ * many entries of size bytes, then fill them from the rows of select_sql. The
+ * statement is finalized on every path. On success *list and *count describe
+ * the entries; the caller sorts them. */
+static bool read_rows(parser* p, const char* count_sql, const char* select_sql,
+                      size_t limit, size_t size, row_reader read, void** list,
+                      size_t* count) {
+  if (!count_rows(p, count_sql, limit, count)) return false;
+  if (*count > SIZE_MAX / size) return fail(p, SPD_ERR_LIMIT);
 
-  if (!schema(p, "config", true) ||
-      !count_rows(p, "SELECT 1 FROM main.config NOT INDEXED",
-                  p->options.limits.max_config_entries, &d->config_count))
-    return false;
-  if (d->config_count > SIZE_MAX / sizeof(spd_config_entry))
-    return fail(p, SPD_ERR_LIMIT);
-
-  spd_config_entry* entries = keep(p, d->config_count * sizeof *entries);
+  unsigned char* entries = keep(p, *count * size);
 
   if (entries == nullptr) return false;
 
-  d->config = entries;
-  sqlite3_stmt* s =
-      prepare(p, "SELECT name,value FROM main.config NOT INDEXED");
+  *list = entries;
+  sqlite3_stmt* s = prepare(p, select_sql);
 
   if (s == nullptr) return false;
 
@@ -468,47 +469,71 @@ static bool configs(parser* p) {
   int rc;
 
   while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
-    int type = sqlite3_column_type(s, 1);
-
-    if (i >= d->config_count || !work(p, 1) ||
-        sqlite3_column_type(s, 0) != SQLITE_TEXT ||
-        (type != SQLITE_BLOB && type != SQLITE_TEXT && type != SQLITE_NULL)) {
+    if (!work(p, 1) || i >= *count) {
       sqlite3_finalize(s);
       return fail(p, SPD_ERR_MALFORMED);
     }
 
-    size_t key_size = (size_t)sqlite3_column_bytes(s, 0);
-    size_t value_size = (size_t)sqlite3_column_bytes(s, 1);
-    size_t ceiling = p->options.limits.max_config_bytes;
-
-    if (key_size > ceiling - p->config_bytes ||
-        value_size > ceiling - p->config_bytes - key_size) {
-      sqlite3_finalize(s);
-      return fail(p, SPD_ERR_LIMIT);
-    }
-
-    p->config_bytes += key_size + value_size;
-    /* Keys, like values, are raw bytes. Asking SQLite for terminated text can
-     * require a second allocation before we make our own terminated copy. */
-    spd_bytes key = copy_column(p, s, 0, key_size);
-    spd_bytes value =
-        key.data == nullptr ? (spd_bytes){0} : copy_column(p, s, 1, value_size);
-
-    if (value.data == nullptr) {
+    if (!read(p, s, entries + i * size)) {
       sqlite3_finalize(s);
       return false;
     }
 
-    entries[i++] = (spd_config_entry){.key = {(const char*)key.data, key.size},
-                                      .value = value,
-                                      .is_null = type == SQLITE_NULL,
-                                      .is_text = type == SQLITE_TEXT};
+    i++;
   }
 
-  if (!finish(p, s, rc) || i != d->config_count)
+  if (!finish(p, s, rc) || i != *count) return fail(p, SPD_ERR_MALFORMED);
+
+  return true;
+}
+/* Read one config row into a spd_config_entry: a text key with a blob, text
+ * or NULL value, both copied, within the total config byte limit. */
+static bool config_row(parser* p, sqlite3_stmt* s, void* slot) {
+  int type = sqlite3_column_type(s, 1);
+
+  if (sqlite3_column_type(s, 0) != SQLITE_TEXT ||
+      (type != SQLITE_BLOB && type != SQLITE_TEXT && type != SQLITE_NULL))
     return fail(p, SPD_ERR_MALFORMED);
 
-  return sort_unique(p, entries, i, sizeof *entries, config_order);
+  size_t key_size = (size_t)sqlite3_column_bytes(s, 0);
+  size_t value_size = (size_t)sqlite3_column_bytes(s, 1);
+  size_t ceiling = p->options.limits.max_config_bytes;
+
+  if (key_size > ceiling - p->config_bytes ||
+      value_size > ceiling - p->config_bytes - key_size)
+    return fail(p, SPD_ERR_LIMIT);
+
+  p->config_bytes += key_size + value_size;
+  /* Keys, like values, are raw bytes. Asking SQLite for terminated text can
+   * require a second allocation before we make our own terminated copy. */
+  spd_bytes key = copy_column(p, s, 0, key_size);
+  spd_bytes value =
+      key.data == nullptr ? (spd_bytes){0} : copy_column(p, s, 1, value_size);
+
+  if (value.data == nullptr) return false;
+
+  *(spd_config_entry*)slot =
+      (spd_config_entry){.key = {(const char*)key.data, key.size},
+                         .value = value,
+                         .is_null = type == SQLITE_NULL,
+                         .is_text = type == SQLITE_TEXT};
+  return true;
+}
+/* Read the config table into a key-sorted array with unique keys. */
+static bool configs(parser* p) {
+  spd_drawing* d = &p->owner->drawing;
+  void* entries = nullptr;
+
+  if (!schema(p, "config", true) ||
+      !read_rows(p, "SELECT 1 FROM main.config NOT INDEXED",
+                 "SELECT name,value FROM main.config NOT INDEXED",
+                 p->options.limits.max_config_entries, sizeof *d->config,
+                 config_row, &entries, &d->config_count))
+    return false;
+
+  d->config = entries;
+  return sort_unique(p, entries, d->config_count, sizeof *d->config,
+                     config_order);
 }
 /* Look up a config entry by C string key, charging the search cost. */
 static const spd_config_entry* config_get(parser* p, const char* key) {
@@ -873,84 +898,60 @@ static int tile_order(parser* p, const void* a, const void* b) {
 
   return (x->tid > y->tid) - (x->tid < y->tid);
 }
+/* Read one layer row into a spd_tile: a non-negative integer tid and a PNG
+ * blob within the per-tile and total tile byte limits. */
+static bool tile_row(parser* p, sqlite3_stmt* s, void* slot) {
+  int64_t tid;
+
+  if (sqlite3_column_type(s, 0) != SQLITE_INTEGER ||
+      sqlite3_column_type(s, 1) != SQLITE_BLOB ||
+      (tid = sqlite3_column_int64(s, 0)) < 0)
+    return fail(p, SPD_ERR_MALFORMED);
+
+  size_t n = (size_t)sqlite3_column_bytes(s, 1);
+
+  if (n > p->options.limits.max_tile_bytes ||
+      n > p->options.limits.max_total_tile_bytes - p->tile_bytes)
+    return fail(p, SPD_ERR_LIMIT);
+
+  p->tile_bytes += n;
+  spd_bytes b = copy_column(p, s, 1, n);
+
+  if (b.data == nullptr) return false;
+
+  bool png = expected_png(b);
+
+  if (!png && p->options.require_png_128) return fail(p, SPD_ERR_MALFORMED);
+  if (!png) p->owner->drawing.invalid_tile_count++;
+
+  *(spd_tile*)slot = (spd_tile){.tid = tid,
+                                .tx = (uint64_t)tid / 4096,
+                                .ty = (uint32_t)((uint64_t)tid % 4096),
+                                .png = b,
+                                .has_expected_ihdr = png};
+  return true;
+}
 /* Read one layer table into a tid-sorted tile array with unique tids. */
 static bool tiles(parser* p, spd_layer* l) {
-  char table[64], sql[160];
+  char table[64], count_sql[160], select_sql[160];
   (void)snprintf(table, sizeof table, "surface_%llu",
                  (unsigned long long)l->id);
 
   if (!schema(p, table, false)) return false;
 
-  (void)snprintf(sql, sizeof sql, "SELECT 1 FROM main.\"%s\" NOT INDEXED",
-                 table);
+  (void)snprintf(count_sql, sizeof count_sql,
+                 "SELECT 1 FROM main.\"%s\" NOT INDEXED", table);
+  (void)snprintf(select_sql, sizeof select_sql,
+                 "SELECT tid,tile FROM main.\"%s\" NOT INDEXED", table);
+  void* list = nullptr;
 
-  if (!count_rows(p, sql, p->options.limits.max_tiles_per_layer,
-                  &l->tile_count))
+  if (!read_rows(p, count_sql, select_sql,
+                 p->options.limits.max_tiles_per_layer, sizeof *l->tiles,
+                 tile_row, &list, &l->tile_count))
     return false;
-  if (l->tile_count > SIZE_MAX / sizeof(spd_tile))
-    return fail(p, SPD_ERR_LIMIT);
-
-  spd_tile* list = keep(p, l->tile_count * sizeof *list);
-
-  if (list == nullptr) return false;
 
   l->tiles = list;
-  (void)snprintf(sql, sizeof sql,
-                 "SELECT tid,tile FROM main.\"%s\" NOT INDEXED", table);
-  sqlite3_stmt* s = prepare(p, sql);
-
-  if (s == nullptr) return false;
-
-  int rc;
-  size_t i = 0;
-
-  while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
-    int64_t tid;
-
-    if (!work(p, 1) || i >= l->tile_count ||
-        sqlite3_column_type(s, 0) != SQLITE_INTEGER ||
-        sqlite3_column_type(s, 1) != SQLITE_BLOB ||
-        (tid = sqlite3_column_int64(s, 0)) < 0) {
-      sqlite3_finalize(s);
-      return fail(p, SPD_ERR_MALFORMED);
-    }
-
-    size_t n = (size_t)sqlite3_column_bytes(s, 1);
-
-    if (n > p->options.limits.max_tile_bytes ||
-        n > p->options.limits.max_total_tile_bytes - p->tile_bytes) {
-      sqlite3_finalize(s);
-      return fail(p, SPD_ERR_LIMIT);
-    }
-
-    p->tile_bytes += n;
-    spd_bytes b = copy_column(p, s, 1, n);
-
-    if (b.data == nullptr) {
-      sqlite3_finalize(s);
-      return false;
-    }
-
-    bool png = expected_png(b);
-
-    if (!png && p->options.require_png_128) {
-      sqlite3_finalize(s);
-      return fail(p, SPD_ERR_MALFORMED);
-    }
-
-    if (!png) p->owner->drawing.invalid_tile_count++;
-
-    list[i++] = (spd_tile){.tid = tid,
-                           .tx = (uint64_t)tid / 4096,
-                           .ty = (uint32_t)((uint64_t)tid % 4096),
-                           .png = b,
-                           .has_expected_ihdr = png};
-  }
-
-  if (!finish(p, s, rc) || i != l->tile_count)
-    return fail(p, SPD_ERR_MALFORMED);
-
-  return sort_unique(p, list, i, sizeof *list, tile_order);
+  return sort_unique(p, list, l->tile_count, sizeof *l->tiles, tile_order);
 }
 /* Count tables beyond config and the layer tables. */
 static bool extras(parser* p) {
@@ -1025,6 +1026,59 @@ static bool setup(parser* p, uint8_t* input, size_t size) {
                       "cache_size=-1024; PRAGMA cell_size_check=ON;",
                       nullptr, nullptr, nullptr));
 }
+/* Check the arguments and the fixed SQLite header bytes before anything is
+ * allocated; returns the first failure or SPD_OK. */
+static spd_status validate_input(const parser* p, const void* data, size_t size,
+                                 spd_drawing* const* output) {
+  if (data == nullptr || output == nullptr) return SPD_ERR_INVALID_ARGUMENT;
+  if (size > p->options.limits.max_file_size ||
+      size > SIZE_MAX - snapshot_padding ||
+      size > (uint64_t)INT64_MAX - snapshot_padding)
+    return SPD_ERR_LIMIT;
+  if (size < 16) return SPD_ERR_UNEXPECTED_EOF;
+  if (memcmp(data, "SQLite format 3\0", 16) != 0)
+    return SPD_ERR_UNSUPPORTED_FORMAT;
+  if (size < 100) return SPD_ERR_UNEXPECTED_EOF;
+
+  const uint8_t* header = data;
+
+  if ((header[18] != 1 && header[18] != 2) ||
+      (header[19] != 1 && header[19] != 2))
+    return SPD_ERR_UNSUPPORTED_FORMAT;
+
+  return SPD_OK;
+}
+/* Copy the input into a padded snapshot and parse it; the caller holds the
+ * engine lock. Failures are left in p->status or p->meter.status. */
+static void parse_locked(parser* p, const void* data, size_t size) {
+  size_t capacity = size + snapshot_padding;
+  uint8_t* input =
+      work(p, capacity) ? spd__internal_alloc(&p->meter, capacity) : nullptr;
+
+  if (input == nullptr) return;
+
+  memcpy(input, data, size);
+  memset(input + size, 0, snapshot_padding);
+  p->owner->drawing.had_wal_header = input[18] == 2 || input[19] == 2;
+  /* SQLite documents this normalization for deserialize. The supplied bytes
+   * must already be a self-contained snapshot; no sidecar is read. */
+  input[18] = input[19] = 1;
+  engine_meter = &p->meter;
+  bool ok = setup(p, input, size) && configs(p) && canvas(p) && layers(p);
+
+  for (size_t i = 0; ok && i < p->owner->drawing.layer_count; i++)
+    ok = tiles(p, &p->layer_list[i]);
+
+  if (ok) ok = extras(p);
+
+  (void)sqlite3_close(p->db);
+  spd__internal_dealloc(&p->meter, input);
+  (void)sqlite3_shutdown();
+  engine_meter = nullptr;
+
+  if (!ok && p->status == SPD_OK && p->meter.status == SPD_OK)
+    p->status = SPD_ERR_MALFORMED;
+}
 /* Validate the header, copy the input, parse it under the engine lock and
  * return the drawing. */
 spd_status spd_open(const void* data, size_t size, const spd_options* options,
@@ -1032,23 +1086,7 @@ spd_status spd_open(const void* data, size_t size, const spd_options* options,
   parser p = {.options = options == nullptr ? spd_options_default() : *options};
   p.meter.ceiling = p.options.limits.max_memory_bytes;
   p.meter.work = p.options.limits.max_work;
-
-  if (data == nullptr || output == nullptr)
-    p.status = SPD_ERR_INVALID_ARGUMENT;
-  else if (size > p.options.limits.max_file_size ||
-           size > SIZE_MAX - snapshot_padding ||
-           size > (uint64_t)INT64_MAX - snapshot_padding)
-    p.status = SPD_ERR_LIMIT;
-  else if (size < 16)
-    p.status = SPD_ERR_UNEXPECTED_EOF;
-  else if (memcmp(data, "SQLite format 3\0", 16) != 0)
-    p.status = SPD_ERR_UNSUPPORTED_FORMAT;
-  else if (size < 100)
-    p.status = SPD_ERR_UNEXPECTED_EOF;
-  else if ((((const uint8_t*)data)[18] != 1 &&
-            ((const uint8_t*)data)[18] != 2) ||
-           (((const uint8_t*)data)[19] != 1 && ((const uint8_t*)data)[19] != 2))
-    p.status = SPD_ERR_UNSUPPORTED_FORMAT;
+  p.status = validate_input(&p, data, size, output);
 
   if (p.status == SPD_OK) {
     p.owner = spd__internal_alloc(&p.meter, sizeof *p.owner);
@@ -1058,37 +1096,7 @@ spd_status spd_open(const void* data, size_t size, const spd_options* options,
       /* Wait before allocating the snapshot so queued opens do not each
        * retain a full input copy. */
       lock_engine();
-      size_t capacity = size + snapshot_padding;
-      uint8_t* input = work(&p, capacity)
-                           ? spd__internal_alloc(&p.meter, capacity)
-                           : nullptr;
-
-      if (input != nullptr) {
-        memcpy(input, data, size);
-        memset(input + size, 0, snapshot_padding);
-        p.owner->drawing.had_wal_header = input[18] == 2 || input[19] == 2;
-        /* SQLite documents this normalization for deserialize. The supplied
-         * bytes must already be a self-contained snapshot; no sidecar is read.
-         */
-        input[18] = input[19] = 1;
-        engine_meter = &p.meter;
-        bool ok =
-            setup(&p, input, size) && configs(&p) && canvas(&p) && layers(&p);
-
-        for (size_t i = 0; ok && i < p.owner->drawing.layer_count; i++)
-          ok = tiles(&p, &p.layer_list[i]);
-
-        if (ok) ok = extras(&p);
-
-        (void)sqlite3_close(p.db);
-        spd__internal_dealloc(&p.meter, input);
-        (void)sqlite3_shutdown();
-        engine_meter = nullptr;
-
-        if (!ok && p.status == SPD_OK && p.meter.status == SPD_OK)
-          p.status = SPD_ERR_MALFORMED;
-      }
-
+      parse_locked(&p, data, size);
       unlock_engine();
     }
   }
@@ -1108,13 +1116,13 @@ spd_status spd_open(const void* data, size_t size, const spd_options* options,
   }
 
   if (p.status != SPD_OK)
-    spd__internal_log_write(SPD_LOG_ERROR, spd_status_string(p.status));
+    spd__internal_log_writef(SPD_LOG_ERROR, "%s", spd_status_string(p.status));
   else if (p.owner->drawing.unknown_format ||
            p.owner->drawing.invalid_tile_count ||
            p.owner->drawing.unknown_layer_field_count ||
            p.owner->drawing.extra_table_count)
-    spd__internal_log_write(SPD_LOG_DEBUG,
-                            "uninterpreted format details retained");
+    spd__internal_log_writef(SPD_LOG_DEBUG,
+                             "uninterpreted format details retained");
 
   return p.status;
 }

@@ -41,8 +41,8 @@ typedef struct spd_owner {
   /* Head of the list of blocks freed with the drawing. */
   spd_block* blocks;
 } spd_owner;
-/* Send a message to the installed log sink, if any. */
-void spd__internal_log_write(spd_log_level level, const char* message);
+/* Format a diagnostic and send it to the installed log sink, if any. */
+void spd__internal_log_writef(spd_log_level level, const char* format, ...);
 /* Spend work units; record SPD_ERR_LIMIT and return false when too few remain.
  */
 bool spd__internal_charge(spd_meter* meter, uint64_t work);
