@@ -1,6 +1,13 @@
 /* Copyright 2026 ALTESSA SOLUTIONS INC.
  * Use of this source code is governed by an MIT-style license that can be
  * found in the LICENSE file. */
+#ifndef _WIN32
+/* fseeko and ftello are POSIX, hidden by a strict -std=c23 without this. */
+#define _POSIX_C_SOURCE 200809L
+/* A 64-bit off_t on 32-bit hosts, so large inputs are not truncated. */
+#define _FILE_OFFSET_BITS 64
+#endif
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -260,109 +267,155 @@ static void text(const spd_drawing* d, size_t size) {
       printf("grid null\n");
   }
 }
-/* Parse options, read the file, open the drawing, print it and optionally write
- * the thumbnail. */
-int main(int argc, char** argv) {
-  const char* path = nullptr;
-  const char* thumb = nullptr;
-  bool as_json = false;
-  spd_options options = spd_options_default();
+/* Parsed command line of one spddump run. */
+typedef struct cli {
+  /* Drawing to read. */
+  const char* path;
+  /* Where to write the embedded thumbnail, or null to skip it. */
+  const char* thumbnail;
+  /* Print JSON rather than plain text. */
+  bool as_json;
+  /* Parser options, with --strict and --require-png-128 applied. */
+  spd_options options;
+} cli;
+/* Fill cli from argv; prints the problem and returns false on a usage error. */
+static bool parse_args(int argc, char** argv, cli* out) {
+  *out = (cli){.options = spd_options_default()};
 
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--json") == 0)
-      as_json = true;
+      out->as_json = true;
     else if (strcmp(argv[i], "--strict") == 0)
-      options.strict = true;
+      out->options.strict = true;
     else if (strcmp(argv[i], "--require-png-128") == 0)
-      options.require_png_128 = true;
+      out->options.require_png_128 = true;
     else if (strcmp(argv[i], "--thumbnail") == 0 && i + 1 < argc)
-      thumb = argv[++i];
-    else if (argv[i][0] != '-' && path == nullptr)
-      path = argv[i];
+      out->thumbnail = argv[++i];
+    else if (argv[i][0] != '-' && out->path == nullptr)
+      out->path = argv[i];
     else {
       fprintf(stderr, "invalid option or extra argument\n");
-      return 2;
+      return false;
     }
   }
 
-  if (path == nullptr) {
+  if (out->path == nullptr) {
     fprintf(stderr,
             "usage: spddump [--json] [--strict] [--require-png-128] "
             "[--thumbnail output.jpg] file.spd\n");
-    return 2;
+    return false;
   }
 
-  FILE* f = fopen(path, "rb");
+  return true;
+}
+/* Move to offset from whence with a 64-bit offset on every platform. */
+static int seek64(FILE* file, int64_t offset, int whence) {
+#ifdef _WIN32
+  return _fseeki64(file, offset, whence);
+#else
+  return fseeko(file, (off_t)offset, whence);
+#endif
+}
+/* Current position as a 64-bit offset, negative on failure. */
+static int64_t tell64(FILE* file) {
+#ifdef _WIN32
+  return _ftelli64(file);
+#else
+  return (int64_t)ftello(file);
+#endif
+}
+/* Read a whole input file of at most limit bytes into a malloc'd buffer;
+ * prints "path: reason" and returns false on failure. */
+static bool read_input(const char* path, size_t limit, uint8_t** data,
+                       size_t* size) {
+  FILE* file = fopen(path, "rb");
+
+  if (file == nullptr) {
+    perror(path);
+    return false;
+  }
+
+  uint8_t* bytes = nullptr;
+  size_t length = 0;
+  const char* problem = nullptr;
+  int64_t end = seek64(file, 0, SEEK_END) != 0 ? -1 : tell64(file);
+
+  if (end < 0 || seek64(file, 0, SEEK_SET) != 0)
+    problem = "cannot seek input";
+  else if (end == 0)
+    problem = "input is empty";
+  else if ((uint64_t)end > limit)
+    problem = "input exceeds the file size limit";
+  else {
+    length = (size_t)end;
+    bytes = malloc(length);
+
+    if (bytes == nullptr)
+      problem = "cannot allocate input buffer";
+    else if (fread(bytes, 1, length, file) != length)
+      problem = ferror(file) ? "cannot read input" : "input ended early";
+  }
+
+  if (fclose(file) != 0 && problem == nullptr) problem = "cannot close input";
+
+  if (problem != nullptr) {
+    fprintf(stderr, "%s: %s\n", path, problem);
+    free(bytes);
+    return false;
+  }
+
+  *data = bytes;
+  *size = length;
+  return true;
+}
+/* Write the drawing's thumbnail to a new file at path, never replacing an
+ * existing one; an absent thumbnail leaves an empty file. Prints the problem
+ * and returns false on failure. */
+static bool write_thumbnail(const char* path, const spd_drawing* d) {
+  /* Exclusive creation avoids truncating the input or any existing file. */
+  FILE* f = fopen(path, "wbx");
 
   if (f == nullptr) {
-    fprintf(stderr, "cannot open input\n");
-    return 1;
+    fprintf(stderr, "cannot create thumbnail output\n");
+    return false;
   }
 
-  if (fseek(f, 0, SEEK_END) != 0) {
-    fprintf(stderr, "cannot seek input\n");
-    fclose(f);
+  spd_bytes image = d->canvas.thumbnail;
+  bool ok =
+      image.size == 0 || fwrite(image.data, 1, image.size, f) == image.size;
+
+  if (fclose(f) != 0) ok = false;
+  if (!ok) fprintf(stderr, "cannot write thumbnail output\n");
+
+  return ok;
+}
+/* Parse options, read the file, open the drawing, print it and optionally write
+ * the thumbnail. Exits 2 on a usage error, 1 on an I/O or parse error and 0 on
+ * success. */
+int main(int argc, char** argv) {
+  cli args;
+
+  if (!parse_args(argc, argv, &args)) return 2;
+
+  uint8_t* data = nullptr;
+  size_t size = 0;
+
+  if (!read_input(args.path, args.options.limits.max_file_size, &data, &size))
     return 1;
-  }
-
-  long length = ftell(f);
-
-  if (length < 0 || (uint64_t)length > options.limits.max_file_size ||
-      fseek(f, 0, SEEK_SET) != 0) {
-    fclose(f);
-    fprintf(stderr, "input size limit or seek failure\n");
-    return 1;
-  }
-
-  size_t size = (size_t)length;
-  uint8_t* data = malloc(size == 0 ? 1 : size);
-
-  if (data == nullptr) {
-    fprintf(stderr, "cannot allocate input buffer\n");
-    fclose(f);
-    return 1;
-  }
-
-  bool read_ok = fread(data, 1, size, f) == size;
-
-  if (fclose(f) != 0) read_ok = false;
-
-  if (!read_ok) {
-    fprintf(stderr, "cannot read input\n");
-    free(data);
-    return 1;
-  }
 
   spd_drawing* d = nullptr;
   spd_error error;
-  spd_status status = spd_open(data, size, &options, &d, &error);
+  spd_status status = spd_open(data, size, &args.options, &d, &error);
   free(data);
 
   if (status != SPD_OK) {
-    fprintf(stderr, "%s\n", error.message);
+    fprintf(stderr, "%s: %s\n", args.path, error.message);
     return 1;
   }
 
-  bool ok = true;
+  bool ok = args.thumbnail == nullptr || write_thumbnail(args.thumbnail, d);
 
-  if (thumb != nullptr) {
-    /* Exclusive creation avoids truncating the input or any existing file. */
-    f = fopen(thumb, "wbx");
-
-    if (f == nullptr) {
-      fprintf(stderr, "cannot create thumbnail output\n");
-      ok = false;
-    } else {
-      spd_bytes image = d->canvas.thumbnail;
-
-      if (image.size != 0 && fwrite(image.data, 1, image.size, f) != image.size)
-        ok = false;
-      if (fclose(f) != 0) ok = false;
-      if (!ok) fprintf(stderr, "cannot write thumbnail output\n");
-    }
-  }
-
-  if (as_json)
+  if (args.as_json)
     json(d, size);
   else
     text(d, size);
