@@ -50,27 +50,24 @@ if (spd_open(data, size, nullptr, &drawing, &error) == SPD_OK) {
 ```
 
 Input is copied temporarily and released before open returns; no SQLite
-connection survives open. Arrays, strings, raw config
-and encoded image bytes are borrowed from the drawing and remain valid until
-`spd_drawing_free` (which accepts null). Treat transparent structures as read-only.
-Failure leaves the output pointer unchanged; the optional error has a status,
-SQLite result code for engine failures (zero otherwise) and a fixed-size, content-free message. There are
-no allocator hooks, matching snnote-lib.
+connection survives open. Arrays, strings, raw config and encoded image bytes
+are borrowed from the drawing and remain valid until `spd_drawing_free` (which
+accepts null). Treat transparent structures as read-only. Failure leaves the
+output pointer unchanged; the optional error has a status, the SQLite result
+code for engine failures (zero otherwise) and a fixed-size, content-free
+message. There are no allocator hooks, matching snnote-lib.
 
 Strings preserve stored bytes with a NUL terminator and explicit byte length,
-including embedded NULs. This first reader does not repair or assume UTF-8.
+including embedded NULs. The reader does not repair or assume UTF-8.
 `spd_config_find` looks up exact byte keys; raw values preserve TEXT/BLOB/NULL
 storage distinctions. Config entries are in binary key order. Layers keep
 protobuf order. Tiles are sorted by ascending `tid`, equivalently `(tx, ty)`
 (column-major): `tid = tx*4096 + ty`, so `tx = tid/4096`, `ty = tid%4096`.
 The quotient `tx` is 64-bit; `ty` is 32-bit and ranges from 0 to 4095.
 
-Only one real Atelier export is available. Renderer comparison with its embedded
-JPEG supports this mapping: the previous axes with saved viewport/canvas gave
-MAE 11.93 and correlation -0.019; corrected axes with painted bounds gave MAE
-0.97 and correlation 0.981. That comparison also changes framing; it does not
-establish viewport semantics or behavior across other exports. See the
-[evidence and viewport analysis](docs/format.md#tile-grid).
+The axis mapping was checked against the embedded JPEG thumbnail of one real
+Atelier export. That check does not establish viewport semantics or behavior
+across other exports. See [docs/format.md](docs/format.md#tile-grid).
 
 | Status | Meaning |
 |---|---|
@@ -99,10 +96,9 @@ compression, bit depth, color type or pixels. `spd_tile_rect` and
 scale. Bounds include fully transparent stored tiles; actual painted pixels
 cannot be determined without decoding. Empty bounds are null rectangles.
 These helpers subtract the saved `vp.x`/`vp.y`; they do not establish a page
-top-left. In the single sample, centering the 1920×2560 page on that saved point
-contains all 143 stored tiles; treating it as top-left overlaps only 29.
-Centre is therefore more plausible, but remains an inference. No half-page
-offset or clipping is applied by the reader.
+top-left. In the one real sample the saved point is more plausibly the page
+centre than its top-left, which remains an inference. The reader applies no
+half-page offset or clipping.
 
 | Default ceiling | Value |
 |---|---|
@@ -172,8 +168,7 @@ spddump --thumbnail thumbnail.jpg drawing.spd
 
 The dumps are deterministic UTF-8. Valid UTF-8 names and keys are JSON strings;
 invalid UTF-8 names and keys are objects of the form `{"hex":"ff00"}` in both
-output modes, preserving bytes without presenting them as Unicode. This changes
-the CLI representation of invalid strings; the C API still preserves all bytes.
+output modes. The C API preserves all bytes.
 Config values are printed only when valid UTF-8 without ASCII control
 characters, except `ls`, `thumbnail` and `templateData`, whose sizes alone are
 shown. JSON includes grid extents, tile byte totals and min/max sizes. Text
