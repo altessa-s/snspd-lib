@@ -1,9 +1,9 @@
 # Supernote Atelier `.spd` format
 
-This is an initial reader based on one self-contained export from Atelier
-1.1.82. Synthetic fixtures test parser behavior; they provide no additional
-evidence about the application's semantics. The observations below are not a
-vendor specification.
+These notes come from one self-contained export from Atelier 1.1.82, which is
+not part of this repository. Synthetic fixtures test parser behavior; they
+provide no evidence about the application's semantics. The observations are not
+a vendor specification.
 
 ## SQLite container
 
@@ -89,12 +89,11 @@ scalar/name fields follow protobuf's last-value rule. IDs above INT64_MAX and
 duplicate final IDs reject the drawing. Numeric IDs are formatted as canonical
 decimal digits in SQL. Every listed layer must have its required table.
 
-The sample's two layer messages are 11 and 20 bytes respectively. The reference
-layer's 20 bytes end immediately after its name. The following `10 02 18 01`
-are **top-level** fields 2 and 3, rather than members of that layer message.
-Their semantics are unknown. No evidence establishes visibility, ordering,
-active-layer selection or layer type for these flags. The original `ls` config
-preserves the complete container; each layer also exposes its raw submessage.
+In the sample, the bytes `10 02 18 01` after the second layer are top-level
+fields 2 and 3, not members of that layer message. Their semantics are unknown,
+as are visibility, ordering, active-layer selection and layer type. The original
+`ls` config preserves the complete container; each layer also exposes its raw
+submessage.
 `unknown_layer_field_count` includes both container and child unknown fields.
 
 Unknown wire types 0, 1, 2 and 5 are skipped with bounds checks. Deprecated
@@ -106,7 +105,7 @@ but bounded protobuf varints are accepted. Unknown fields are never interpreted.
 ## Tile grid
 
 Each row contains one undecoded PNG. The observed tiles have 128×128 IHDRs,
-8-bit **grayscale with alpha** (PNG color type 4), rather than RGBA (type 6).
+8-bit grayscale with alpha (PNG color type 4), not RGBA (type 6).
 The library imposes neither color type nor bit depth. The optional check tests
 only the PNG signature, first IHDR chunk length/type and 128×128 dimensions,
 requiring at least the complete 33-byte signature/IHDR/CRC region. It does not
@@ -131,44 +130,19 @@ can round extremely large coordinates; bounds dimensions are calculated from
 integer coordinate spans before conversion so a single large tile still spans
 128 pixels.
 
-The axis mapping corrects an earlier transposed interpretation. snrender-lib
-rendered the one available real export and compared an aspect-preserving,
-centered fit with its embedded 600×800 JPEG thumbnail:
+Comparing a render with the sample's embedded 600×800 JPEG thumbnail (mean
+absolute error 0.97 on 0–255, correlation 0.981) supports the column-major axes
+above. That check does not establish the meaning of the saved viewport.
 
-| Mapping and framing | MAE (0–255) | Correlation |
-|---|---:|---:|
-| Previous `tx=tid%4096`, `ty=tid/4096`; saved viewport/canvas | 11.93 | -0.019 |
-| Corrected column-major axes; painted bounds | 0.97 | 0.981 |
-
-The matching layout supports the corrected axes. The numerical comparison also
-changes framing, so it is not an isolated axis-only experiment and cannot
-establish the saved viewport's meaning. No second real sample exists in this
-investigation; synthetic fixtures do not validate format semantics.
-
-Read-only numeric inspection of that same sample establishes:
-
-- Layer 1 has 143 stored tiles, tx 1946…1958 and ty 1945…1962 inclusive;
-  the reference layer is empty.
-- Stored tile bounds in absolute pixels are [249088,250752) × [248960,251264),
-  width 1664 and height 2304 (13×18 tiles).
-- vp.x = vp.y = 249984, or tile coordinate (1953,1953), and vp.scale = 1.
-  Relative to that point, stored bounds are (-896,-1024,1664,2304).
-  The point is 7 tiles from the left and 8 from the top of those bounds;
-  their centre is (1952.5,1954), offset (-64,+128) pixels from vp.
-- The canvas is 1920×2560 pixels (15×20 tiles). If vp is its top-left, the page
-  spans [1953,1968) × [1953,1973) in tile coordinates, overlapping only 29 of
-  143 stored tiles; 114 lie outside.
-- If vp is its centre, the page spans [1945.5,1960.5) × [1943,1963), or
-  [249024,250944) × [248704,251264) pixels. All 143 stored tiles fit fully
-  inside; margins around their bounds are left 64, right 192, top 256,
-  bottom 0 pixels.
-
-Centre is more plausible than page top-left for this sample, but remains an
-inference: tiles can be transparent or outside the intended page, and thumbnail
-framing need not follow the saved viewport. The reader makes no page-anchor
-claim. Geometry helpers retain the explicit subtraction above, accept fractional
-viewport coordinates, expose `vp.scale` without applying it, and perform no
-half-page offset, clipping or deletion. Extents describe stored tile rectangles,
+In the sample, the stored tiles of the one non-empty layer span 13×18 tiles and
+`vp` is a point inside them. Treating `vp` as the page top-left leaves most
+tiles outside the 1920×2560 canvas; treating it as the page centre contains
+them all. Centre is therefore more plausible, but it is an inference: tiles can
+be transparent or outside the intended page, and thumbnail framing need not
+follow the saved viewport. The reader makes no page-anchor claim. Geometry
+helpers subtract `vp.x`/`vp.y` as shown above, accept fractional viewport
+coordinates, expose `vp.scale` without applying it, and perform no half-page
+offset, clipping or deletion. Extents describe stored tile rectangles,
 including potentially transparent tiles, not nontransparent ink.
 
 ## Limits and unknowns

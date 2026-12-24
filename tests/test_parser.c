@@ -9,6 +9,7 @@
 
 #include "../src/spd_internal.h"
 #include "snspd/snspd.h"
+/* Abort the test with the failing line and expression when c is false. */
 #define CHECK(c)                                      \
   do {                                                \
     if (!(c)) {                                       \
@@ -16,6 +17,8 @@
       exit(1);                                        \
     }                                                 \
   } while (0)
+
+/* Read the named fixture file fully into a new buffer owned by the caller. */
 static uint8_t* load(const char* name, size_t* size) {
   char path[1024];
   (void)snprintf(path, sizeof path, "%s/%s.spd", SPD_FIXTURE_DIR, name);
@@ -32,6 +35,8 @@ static uint8_t* load(const char* name, size_t* size) {
   CHECK(fclose(f) == 0);
   return data;
 }
+/* Open a fixture and check the status, error record and untouched output; null
+ * unless SPD_OK was expected. */
 static spd_drawing* open_fixture(const char* name, const spd_options* options,
                                  spd_status expected) {
   size_t size;
@@ -41,18 +46,24 @@ static spd_drawing* open_fixture(const char* name, const spd_options* options,
   spd_error error = {.status = SPD_ERR_INVALID_ARGUMENT};
   spd_status rc = spd_open(data, size, options, &out, &error);
   free(data);
+
   if (rc != expected)
     fprintf(stderr, "fixture %s expected %d got %d (%s)\n", name, expected, rc,
             error.message);
+
   CHECK(rc == expected);
   CHECK(error.status == rc);
   CHECK(error.message[0] != 0);
+
   if (rc != SPD_OK) {
     CHECK(out == &sentinel);
     return nullptr;
   }
+
   return out;
 }
+/* Damaged fixtures are rejected with the expected status, and WAL-flagged input
+ * is accepted. */
 static void malformed(void) {
   const char* names[] = {"missing-table",
                          "wrong-types",
@@ -78,14 +89,18 @@ static void malformed(void) {
                          "virtual-config",
                          "attach-schema",
                          "truncated"};
+
   for (size_t i = 0; i < sizeof names / sizeof *names; i++)
     (void)open_fixture(names[i], nullptr, SPD_ERR_MALFORMED);
+
   spd_drawing* wal = open_fixture("wal", nullptr, SPD_OK);
   CHECK(wal->had_wal_header && wal->layers[0].tile_count == 3);
   spd_drawing_free(wal);
   (void)open_fixture("corrupt-header", nullptr, SPD_ERR_UNSUPPORTED_FORMAT);
   (void)open_fixture("empty", nullptr, SPD_ERR_UNEXPECTED_EOF);
 }
+/* A memory ceiling one byte short of the padded snapshot fails before SQLite
+ * starts. */
 static void snapshot_padding(void) {
   size_t size;
   uint8_t* input = load("valid", &size);
@@ -102,8 +117,12 @@ static void snapshot_padding(void) {
   free(input);
 }
 #ifdef SPD_TEST_WRAP_KEEP
+/* When set, the wrapped keep fails on the first config key allocation. */
 static bool fail_config_key;
+/* Linker-provided original of spd__internal_keep. */
 void* __real_spd__internal_keep(spd_owner*, spd_meter*, size_t);
+/* Replacement for spd__internal_keep that injects an allocation failure when
+ * fail_config_key is set. */
 void* __wrap_spd__internal_keep(spd_owner* owner, spd_meter* meter,
                                 size_t size) {
   if (fail_config_key && size == sizeof("fmt_ver")) {
@@ -113,14 +132,18 @@ void* __wrap_spd__internal_keep(spd_owner* owner, spd_meter* meter,
     meter->status = SPD_ERR_OUT_OF_MEMORY;
     return nullptr;
   }
+
   return __real_spd__internal_keep(owner, meter, size);
 }
+/* An allocation failure on a config key surfaces as SPD_ERR_OUT_OF_MEMORY. */
 static void config_key_failure(void) {
   fail_config_key = true;
   (void)open_fixture("valid", nullptr, SPD_ERR_OUT_OF_MEMORY);
   fail_config_key = false;
 }
 #endif
+/* A repeated layer name keeps the last value and does not copy the earlier one.
+ */
 static void repeated_name(void) {
   spd_drawing* d = open_fixture("repeated-name", nullptr, SPD_OK);
   const spd_layer* l = &d->layers[0];
@@ -131,16 +154,21 @@ static void repeated_name(void) {
    * needs its own NUL-terminated allocation. */
   for (spd_block* b = ((spd_owner*)d)->blocks; b != nullptr; b = b->h.next)
     CHECK(b->h.size != 1025);
+
   spd_drawing_free(d);
 }
+/* Extra tables are counted and the model retains far less than the input size.
+ */
 static void extra_tables_and_retained_storage(void) {
   spd_drawing* d = open_fixture("sqlite-prefix", nullptr, SPD_OK);
   CHECK(d->extra_table_count == 4);
   spd_drawing_free(d);
   d = open_fixture("valid", nullptr, SPD_OK);
   size_t retained = sizeof(spd_owner);
+
   for (spd_block* b = ((spd_owner*)d)->blocks; b != nullptr; b = b->h.next)
     retained += sizeof *b + b->h.size;
+
   size_t size;
   uint8_t* input = load("valid", &size);
   /* The small model must not retain the much larger SQLite snapshot. */
@@ -149,6 +177,8 @@ static void extra_tables_and_retained_storage(void) {
   CHECK(d->layers[0].tiles[0].png.data[0] == 0x89);
   spd_drawing_free(d);
 }
+/* Check parsed values, tile geometry, bounds and config lookup on the valid
+ * fixture and layout edge cases. */
 static void model(void) {
   spd_drawing* d = open_fixture("valid", nullptr, SPD_OK);
   CHECK(d->layer_count == 2);
@@ -251,6 +281,8 @@ static void model(void) {
   CHECK(!d->canvas.has_ppi);
   spd_drawing_free(d);
 }
+/* Strict mode, PNG checks and each single limit behave as documented, and
+ * failure cleanup holds across budgets. */
 static void policies(void) {
   spd_drawing* d = open_fixture("unknown-version", nullptr, SPD_OK);
   CHECK(d->unknown_format);
@@ -261,6 +293,7 @@ static void policies(void) {
   d = open_fixture("valid", &o, SPD_OK);
   spd_drawing_free(d);
   const char* invalid[] = {"non-png", "wrong-ihdr"};
+
   for (size_t i = 0; i < 2; i++) {
     d = open_fixture(invalid[i], nullptr, SPD_OK);
     CHECK(d->invalid_tile_count == 3);
@@ -268,6 +301,7 @@ static void policies(void) {
     o.require_png_128 = true;
     (void)open_fixture(invalid[i], &o, SPD_ERR_MALFORMED);
   }
+
   o = spd_options_default();
   o.limits.max_file_size = 1;
   (void)open_fixture("valid", &o, SPD_ERR_LIMIT);
@@ -298,6 +332,7 @@ static void policies(void) {
   o = spd_options_default();
   o.limits.max_memory_bytes = 50000;
   (void)open_fixture("large-config", &o, SPD_ERR_LIMIT);
+
   /* Exercise failure cleanup at different SQLite/model allocation and VM
    * stages. */
   for (uint64_t budget = 0; budget < 120000; budget += 3000) {
@@ -311,6 +346,7 @@ static void policies(void) {
     spd_drawing_free(out);
     free(data);
   }
+
   for (size_t budget = 0; budget < 180000; budget += 5000) {
     o = spd_options_default();
     o.limits.max_memory_bytes = budget;
@@ -323,7 +359,9 @@ static void policies(void) {
     free(data);
   }
 }
+/* Number of log callbacks seen so far. */
 static int callbacks;
+/* Log sink that validates its arguments and reenters the library. */
 static void sink(spd_log_level level, const char* message, void* context) {
   CHECK(context == &callbacks);
   CHECK(message != nullptr);
@@ -334,6 +372,7 @@ static void sink(spd_log_level level, const char* message, void* context) {
   CHECK(spd_open(nullptr, 0, nullptr, nullptr, nullptr) ==
         SPD_ERR_INVALID_ARGUMENT);
 }
+/* Log sink that only validates its arguments and counts the call. */
 static void simple_sink(spd_log_level level, const char* message,
                         void* context) {
   (void)level;
@@ -341,11 +380,13 @@ static void simple_sink(spd_log_level level, const char* message,
   CHECK(context == &callbacks);
   callbacks++;
 }
+/* Log sink that silences logging and then runs sink. */
 static void reentrant_sink(spd_log_level level, const char* message,
                            void* context) {
   spd_log_silence();
   sink(level, message, context);
 }
+/* Argument errors, sink installation, reentrancy and status strings. */
 static void diagnostics(void) {
   spd_drawing* out = nullptr;
   spd_error error;
@@ -366,9 +407,11 @@ static void diagnostics(void) {
   spd_log_install(nullptr, nullptr);
   CHECK(strcmp(spd_status_string((spd_status)999), "unknown status") == 0);
 }
+/* Fan-out and cyclic b-tree fixtures stop with a limit or malformed status. */
 static void btree_limits(void) {
   const char* names[] = {"dag-config-4", "dag-config-19", "dag-surface_1-4",
                          "dag-surface_1-19"};
+
   for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
     (void)open_fixture(names[i], nullptr, SPD_ERR_LIMIT);
     /* With row ceilings removed, the VM work meter must still stop fan-out. */
@@ -378,27 +421,34 @@ static void btree_limits(void) {
     o.limits.max_work = 200000;
     (void)open_fixture(names[i], &o, SPD_ERR_LIMIT);
   }
+
   (void)open_fixture("cycle-config", nullptr, SPD_ERR_MALFORMED);
   (void)open_fixture("cycle-surface_1", nullptr, SPD_ERR_MALFORMED);
   (void)open_fixture("cycle-deep-config", nullptr, SPD_ERR_MALFORMED);
   (void)open_fixture("cycle-deep-surface_1", nullptr, SPD_ERR_MALFORMED);
 }
+/* Accepted schema variants, locale-independent decimal rounding and corrupt
+ * page reporting. */
 static void schema_variants_rounding_and_corruption(void) {
   const char* names[] = {"without-rowid",  "nullable-config",
                          "nonnull-config", "collation-index",
                          "trigger",        "unordered-config"};
+
   for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
     spd_drawing* d = open_fixture(names[i], nullptr, SPD_OK);
     CHECK(d->layers[0].tile_count == 3);
     CHECK(spd_config_find(d, "fmt_ver", 7) != nullptr);
     spd_drawing_free(d);
   }
+
   /* Exercise a decimal-comma process locale when installed. Conversion must
    * use its own C locale; platforms with minimal locale data still run all
    * numerical rounding cases. Restore before other tests. */
   const char* locales[] = {"de_DE.UTF-8", "fr_FR.UTF-8", "de_DE", "fr_FR"};
+
   for (size_t i = 0; i < sizeof locales / sizeof *locales; i++)
     if (setlocale(LC_NUMERIC, locales[i]) != nullptr) break;
+
   spd_drawing* d = open_fixture("decimal-rounding", nullptr, SPD_OK);
   CHECK(d->canvas.ppi == 0x1.fffffffffffffp+1023);
   CHECK(d->canvas.width == 0x1p-1022);
@@ -421,12 +471,14 @@ static void schema_variants_rounding_and_corruption(void) {
   CHECK(error.value != 0);
   free(bytes);
 }
+/* Run every test, or the --btree and --large FILE modes. */
 int main(int argc, char** argv) {
   if (argc == 2 && strcmp(argv[1], "--btree") == 0) {
     btree_limits();
     puts("fan-out depth 4/19 and cycles: OK");
     return 0;
   }
+
   if (argc == 3 && strcmp(argv[1], "--large") == 0) {
     FILE* f = fopen(argv[2], "rb");
     CHECK(f != nullptr && fseek(f, 0, SEEK_END) == 0);
@@ -439,14 +491,17 @@ int main(int argc, char** argv) {
     spd_drawing* d = nullptr;
     spd_error error;
     spd_status rc = spd_open(bytes, size, nullptr, &d, &error);
+
     if (rc != SPD_OK)
       fprintf(stderr, "large: %s (%lld)\n", error.message,
               (long long)error.value);
+
     CHECK(rc == SPD_OK && d->layers[0].tile_count == 63);
     spd_drawing_free(d);
     free(bytes);
     return 0;
   }
+
   snapshot_padding();
 #ifdef SPD_TEST_WRAP_KEEP
   config_key_failure();
